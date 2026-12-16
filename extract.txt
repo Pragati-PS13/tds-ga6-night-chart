@@ -441,6 +441,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -565,6 +566,68 @@ TARGETS_JS = r"""
 """
 
 
+READOUT_JS = r"""
+(code) => {
+  // smallest visible element that mentions this date code AND shows a value (text digits, image or canvas)
+  let best = null;
+  for (const el of document.querySelectorAll('body *')) {
+    if (el.closest('svg') || el.tagName === 'BUTTON') continue;
+    const t = (el.innerText || '');
+    if (!t.includes(code)) continue;
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height || r.height > 200) continue;
+    const media = el.querySelector('img, canvas, svg, picture');
+    const digits = /\d{3,}/.test(t.replace(code, ''));
+    if (!media && !digits) continue;
+    if (!best || best.contains(el)) best = el;
+  }
+  if (!best) return null;
+  const r = best.getBoundingClientRect();
+  const img = best.querySelector('img');
+  return {x: r.x, y: r.y, width: r.width, height: r.height, text: best.innerText.trim().slice(0, 200),
+          src: img ? (img.currentSrc || img.src || '').slice(0, 100) : ''};
+}
+"""
+
+CODE_BTN = re.compile(r"^\s*[A-Z]{1,4}[-_]?\d{1,4}\s*$")
+
+
+async def _date_readouts(page: Any, out_dir: Path, deadline: float) -> list[dict]:
+    """Click every date button (D01, D02 ...) and photograph the value it reveals.
+    Some charts show the exact value only as a picture of digits, so text scraping finds nothing."""
+    found: list[dict] = []
+    buttons = page.get_by_role("button", name=CODE_BTN)
+    n = await buttons.count()
+    if n < 2:
+        return found
+    (out_dir / "values").mkdir(parents=True, exist_ok=True)
+    for i in range(min(n, 120)):
+        if time.monotonic() > deadline:
+            break
+        b = buttons.nth(i)
+        try:
+            code = (await b.inner_text()).strip()
+            await b.scroll_into_view_if_needed(timeout=3000)
+            await b.click(timeout=5000)
+            await page.wait_for_timeout(900)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=3000)
+            except Exception:
+                pass
+            box = await page.evaluate(READOUT_JS, code)
+            item = {"code": code, "text": (box or {}).get("text", ""), "image": None}
+            if box:
+                clip = {"x": max(0, box["x"] - 4), "y": max(0, box["y"] - 4),
+                        "width": box["width"] + 8, "height": box["height"] + 8}
+                path = out_dir / "values" / f"{code}.png"
+                await page.screenshot(path=str(path), clip=clip)
+                item["image"] = f"values/{code}.png"
+            found.append(item)
+        except Exception as ex:
+            found.append({"code": f"button {i}", "error": f"{type(ex).__name__}: {str(ex)[:100]}"})
+    return found
+
+
 def _redact(url: str) -> str:
     """Drop query strings / fragments so signed parameters never reach a file or a log."""
     p = urlsplit(url)
@@ -641,6 +704,7 @@ async def extract_page(page: Any, recorder: Recorder, out_dir: Path, *, hover_se
     await page.wait_for_timeout(1500)
     text = await page.inner_text("body")
     state = await page.evaluate(STATE_JS)
+    readouts = await _date_readouts(page, out_dir, time.monotonic() + 120)
     tooltips = await _hover_sweep(page, time.monotonic() + hover_seconds)
     await page.wait_for_timeout(800)
     await recorder.settle()
@@ -677,6 +741,9 @@ async def extract_page(page: Any, recorder: Recorder, out_dir: Path, *, hover_se
     c = candidate_from_texts(state.get("texts") or [], "markup", "svg title/aria/data-*")
     if c:
         cands.append(c)
+    c = candidate_from_texts([r.get("text", "") for r in readouts], "markup", "date-button readout text")
+    if c:
+        cands.append(c)
     c = candidate_from_texts(tooltips, "tooltip", "hover")
     if c:
         cands.append(c)
@@ -691,6 +758,7 @@ async def extract_page(page: Any, recorder: Recorder, out_dir: Path, *, hover_se
     st["scripts"] = (st.get("scripts") or "")[:500_000]
     (out_dir / "chart_state.json").write_text(json.dumps(st, indent=1, default=str)[:20_000_000])
     (out_dir / "tooltips.json").write_text(json.dumps(tooltips, indent=1))
+    (out_dir / "readouts.json").write_text(json.dumps(readouts, indent=1))
     (out_dir / "candidates.json").write_text(json.dumps(
         [{"source": c.source, "series": c.series, "where": c.where, "exact": c.exact, "values": c.values} for c in cands],
         indent=1))
@@ -698,7 +766,7 @@ async def extract_page(page: Any, recorder: Recorder, out_dir: Path, *, hover_se
                "values": choice.values if choice else None,
                "confident": bool(choice and choice.confident), "reason": choice.reason if choice else "no candidates"}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=1))
-    return {"assignment": assignment, "choice": choice, "axis": axis, "candidates": cands}
+    return {"assignment": assignment, "choice": choice, "axis": axis, "candidates": cands, "readouts": readouts}
 
 
 async def _main(url: str, out: str) -> int:
