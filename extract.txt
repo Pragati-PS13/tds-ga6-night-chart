@@ -1,0 +1,725 @@
+Reproducible extraction for GA6 'The chart without a CSV'
+=========================================================
+
+Steps (any machine with Python 3.10+):
+  1. pip install playwright && python -m playwright install chromium
+  2. save the two files below as ga6/values.py and ga6/extract.py (plus an empty ga6/__init__.py)
+  3. python -m ga6.extract '<your own chart link from the GA6 page>' out
+  4. out/report.json is the answer; out/ also keeps page text, downloaded data, chart-library state,
+     hover tooltips and a screenshot for checking.
+
+How values are chosen: candidates come from downloaded JSON, chart-library memory (Chart.js, ECharts, Plotly,
+Highcharts, Vega, d3 __data__), page variables, SVG titles/aria labels and hover tooltips. The chosen set must
+cover every date code on the axis, prefers exact (unrounded) numbers, and is cross-checked against the other
+sources. If the reader is unsure, Claude reviews the saved evidence and writes report.json.
+
+This run: checked by Claude
+
+----- ga6/values.py -----
+"""
+Pure helpers (no browser) that turn whatever the chart page exposed into
+{"date code": whole-dollar integer} candidates, and pick the most trustworthy one.
+
+Sources, from most to least trustworthy:
+  network  - JSON the page downloaded (exact numbers)
+  library  - chart-library memory: Chart.js / ECharts / Plotly / Highcharts / d3-bound data
+  globals  - page-level JS variables
+  markup   - SVG <title>, aria-label, data-* attributes
+  tooltip  - text shown while hovering (may be rounded)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Optional
+
+CODE_RE = re.compile(r"^[A-Za-z]{1,4}[-_]?\d{1,4}$")
+CODE_IN_TEXT = re.compile(r"\b([A-Z]{1,4}[-_]?\d{1,4})\b")
+NUM_IN_TEXT = re.compile(r"(?<![\w.])(-?\$?\s?-?\d[\d,]*(?:\.\d+)?)\s*([KkMm](?![a-z]))?")
+PRIORITY = {"network": 5, "library": 5, "globals": 4, "script": 3, "markup": 3, "tooltip": 2}
+LABEL_KEYS = ("date", "code", "label", "x", "name", "day", "category", "key", "id", "period")
+VALUE_HINT = re.compile(r"(?i)revenue|sales|value|amount|y$|^y|total|usd|dollar")
+BAD_SERIES = re.compile(r"(?i)cost|expense|target|forecast|budget|units|qty|quantity|count|profit|margin|avg|average|trend|index")
+
+
+@dataclass
+class Candidate:
+    source: str            # network / library / globals / script / markup / tooltip
+    values: dict[str, int]
+    exact: bool = True     # False when parsed from rounded text like "12.3K"
+    series: str = ""       # series / field name when known
+    where: str = ""        # human-readable origin
+
+    def key(self) -> tuple:
+        return tuple(sorted(self.values.items()))
+
+
+def is_code(s: Any) -> bool:
+    return isinstance(s, str) and bool(CODE_RE.match(s.strip()))
+
+
+def norm_code(s: str) -> str:
+    return s.strip()
+
+
+def to_number(v: Any) -> Optional[tuple[float, bool]]:
+    """-> (value, exact) ; exact=False for K/M-suffixed text."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v), True
+    if isinstance(v, str):
+        m = re.fullmatch(r"\s*\$?\s*(-?[\d,]*\.?\d+)\s*([KkMm])?\s*(?:USD)?\s*", v)
+        if not m:
+            return None
+        try:
+            x = float(m.group(1).replace(",", ""))
+        except ValueError:
+            return None
+        suf = (m.group(2) or "").lower()
+        if suf == "k":
+            return x * 1_000, False
+        if suf == "m":
+            return x * 1_000_000, False
+        return x, True
+    return None
+
+
+def whole(x: float) -> int:
+    return int(round(x))
+
+
+# ---------------------------------------------------------------- JSON walking
+def candidates_from_json(obj: Any, source: str, where: str = "") -> list[Candidate]:
+    out: list[Candidate] = []
+    label_lists: list[tuple[str, list[str]]] = []
+    num_lists: list[tuple[str, str, list[Any]]] = []   # (path, series-name, values)
+
+    def walk(o: Any, path: str, depth: int, name_hint: str) -> None:
+        if depth > 12:
+            return
+        if isinstance(o, dict):
+            # 1. {"D01": 123, "D02": 456}
+            pairs = {norm_code(k): to_number(v) for k, v in o.items() if is_code(k)}
+            good = {k: v for k, v in pairs.items() if v is not None}
+            if len(good) >= 2 and len(good) >= 0.8 * len(pairs):
+                out.append(Candidate(source, {k: whole(v[0]) for k, v in good.items()},
+                                     exact=all(v[1] for v in good.values()), series=name_hint, where=path))
+            nm = ""
+            for k in ("label", "name", "seriesName", "title", "key"):
+                if isinstance(o.get(k), str) and not is_code(o.get(k)):
+                    nm = o[k]
+                    break
+            for k, v in o.items():
+                walk(v, f"{path}.{k}", depth + 1, nm or str(k))
+        elif isinstance(o, list) and o:
+            if all(is_code(x) for x in o) and len(o) >= 2:
+                label_lists.append((path, [norm_code(x) for x in o]))
+                return
+            if all(to_number(x) is not None for x in o):
+                num_lists.append((path, name_hint, o))
+                return
+            # 2. [{"date": "D01", "revenue": 123}, ...]
+            if all(isinstance(x, dict) for x in o) and len(o) >= 2:
+                lk = None
+                for k in LABEL_KEYS + tuple(o[0].keys()):
+                    if all(is_code(x.get(k)) for x in o):
+                        lk = k
+                        break
+                if lk:
+                    num_keys = [k for k in o[0].keys() if k != lk and all(to_number(x.get(k)) is not None for x in o)]
+                    for k in num_keys:
+                        vals = {norm_code(x[lk]): to_number(x[k]) for x in o}
+                        out.append(Candidate(source, {c: whole(v[0]) for c, v in vals.items()},
+                                             exact=all(v[1] for v in vals.values()), series=str(k), where=f"{path}[*].{k}"))
+            # 3. [["D01", 123], ...]
+            if all(isinstance(x, (list, tuple)) and len(x) >= 2 and is_code(x[0]) and to_number(x[1]) is not None for x in o) and len(o) >= 2:
+                vals = {norm_code(x[0]): to_number(x[1]) for x in o}
+                out.append(Candidate(source, {c: whole(v[0]) for c, v in vals.items()},
+                                     exact=all(v[1] for v in vals.values()), series=name_hint, where=path))
+                return
+            # Chart.js style [{x: "D01", y: 123}] is handled by 2. ; points like {y: 1} without labels:
+            if all(isinstance(x, dict) and to_number(x.get("y", x.get("value"))) is not None for x in o):
+                num_lists.append((path, name_hint, [x.get("y", x.get("value")) for x in o]))
+            for i, x in enumerate(o[:5000]):
+                walk(x, f"{path}[{i}]", depth + 1, name_hint)
+
+    walk(obj, where or "$", 0, "")
+    # 4. parallel arrays: labels list + same-length numeric list anywhere in the same object
+    for lpath, labels in label_lists:
+        for npath, nname, nums in num_lists:
+            if len(nums) == len(labels):
+                vals = [to_number(x) for x in nums]
+                out.append(Candidate(source, {c: whole(v[0]) for c, v in zip(labels, vals)},
+                                     exact=all(v[1] for v in vals), series=nname or npath.rsplit(".", 1)[-1],
+                                     where=f"{lpath} + {npath}"))
+    return [c for c in out if len(c.values) >= 2]
+
+
+def point_records(obj: Any, depth: int = 0) -> list[tuple[str, dict[str, tuple[float, bool]]]]:
+    """Single data points, e.g. one hover response {"date": "D04", "revenue": 12345} -> [("D04", {"revenue": ...})]."""
+    out: list[tuple[str, dict[str, tuple[float, bool]]]] = []
+    if depth > 6:
+        return out
+    if isinstance(obj, dict):
+        codes = [(k, v) for k, v in obj.items() if is_code(v)]
+        nums = {str(k): n for k, v in obj.items() if (n := to_number(v)) is not None and not is_code(v)}
+        if len(codes) == 1 and nums:
+            out.append((norm_code(codes[0][1]), nums))
+        else:
+            for v in obj.values():
+                out += point_records(v, depth + 1)
+    elif isinstance(obj, list) and len(obj) == 1:
+        out += point_records(obj[0], depth + 1)
+    return out
+
+
+def candidates_from_points(records: list[tuple[str, dict[str, tuple[float, bool]]]], source: str = "network",
+                           where: str = "single-point responses") -> list[Candidate]:
+    by_field: dict[str, dict[str, tuple[float, bool]]] = {}
+    for code, nums in records:
+        for f, n in nums.items():
+            by_field.setdefault(f, {})[code] = n
+    return [Candidate(source, {c: whole(n[0]) for c, n in vals.items()}, exact=all(n[1] for n in vals.values()),
+                      series=f, where=where)
+            for f, vals in by_field.items() if len(vals) >= 2]
+
+
+# ---------------------------------------------------------------- text parsing
+def parse_value_text(text: str) -> Optional[tuple[str, int, bool]]:
+    """'D07 · Revenue: $12,345' -> ('D07', 12345, True)."""
+    if not text:
+        return None
+    codes = CODE_IN_TEXT.findall(text)
+    if not codes:
+        return None
+    code = codes[0]
+    rest = text.replace(code, " ", 1)
+    m = re.search(r"(?i)revenue[^\d$-]{0,20}(-?\$?\s?[\d,]+(?:\.\d+)?)\s*([KkMm](?![a-z]))?", rest)
+    if not m:
+        m = re.search(r"(\$\s?-?[\d,]+(?:\.\d+)?)\s*([KkMm](?![a-z]))?", rest)
+    if not m:
+        nums = [x for x in NUM_IN_TEXT.finditer(rest) if re.search(r"\d{2,}", x.group(1))]
+        if not nums:
+            return None
+        m = max(nums, key=lambda x: len(re.sub(r"\D", "", x.group(1))))
+    raw = (m.group(1) + (m.group(2) or "")).replace(" ", "")
+    n = to_number(raw)
+    if n is None:
+        return None
+    return code, whole(n[0]), n[1]
+
+
+def candidate_from_texts(texts: Iterable[str], source: str, where: str = "") -> Optional[Candidate]:
+    vals: dict[str, int] = {}
+    exact = True
+    conflict = False
+    for t in texts:
+        p = parse_value_text(t)
+        if not p:
+            continue
+        code, v, ex = p
+        if code in vals and vals[code] != v:
+            conflict = True
+        vals.setdefault(code, v)
+        exact = exact and ex
+    if len(vals) < 2:
+        return None
+    return Candidate(source, vals, exact=exact and not conflict, where=where + (" (conflicting texts)" if conflict else ""))
+
+
+def candidates_from_script_text(text: str, where: str = "inline script") -> list[Candidate]:
+    """Find JSON-ish literals inside inline <script> text and object-literal pairs like D01: 123."""
+    out: list[Candidate] = []
+    for m in re.finditer(r"(\{[^<>]{20,200000}?\}|\[[^<>]{20,200000}?\])(?=\s*[;,)\n])", text):
+        chunk = m.group(1)
+        try:
+            obj = json.loads(chunk)
+        except Exception:
+            try:
+                obj = json.loads(re.sub(r"([{,]\s*)([A-Za-z_]\w*)\s*:", r'\1"\2":', chunk).replace("'", '"'))
+            except Exception:
+                continue
+        out += candidates_from_json(obj, "script", where)
+    pairs = re.findall(r"""["']?\b([A-Z]{1,4}\d{1,4})\b["']?\s*:\s*(-?\d+(?:\.\d+)?)""", text)
+    if len(pairs) >= 2:
+        out.append(Candidate("script", {c: whole(float(v)) for c, v in pairs}, where=where + " pairs"))
+    return out
+
+
+# ---------------------------------------------------------------- choosing
+@dataclass
+class Choice:
+    values: dict[str, int]
+    confident: bool
+    reason: str
+    candidates: list[Candidate] = field(default_factory=list)
+
+
+def axis_labels_from_text(text: str) -> list[str]:
+    """Date codes visible on the chart, keeping only the dominant style (e.g. all 'D..' codes)."""
+    seen: list[str] = []
+    for c in CODE_IN_TEXT.findall(text or ""):
+        if c not in seen:
+            seen.append(c)
+    if not seen:
+        return []
+    def style(c: str) -> tuple:
+        m = re.match(r"([A-Za-z]+[-_]?)(\d+)", c)
+        return (m.group(1), len(m.group(2))) if m else (c, 0)
+    counts: dict[tuple, int] = {}
+    for c in seen:
+        counts[style(c)] = counts.get(style(c), 0) + 1
+    top, n = max(counts.items(), key=lambda kv: kv[1])
+    if n < 3:
+        return []
+    return sorted([c for c in seen if style(c) == top], key=_code_sort)
+
+
+def choose(cands: list[Candidate], axis_labels: Optional[list[str]] = None) -> Optional[Choice]:
+    cands = [c for c in cands if len(c.values) >= 2]
+    if not cands:
+        return None
+    # merge identical candidates (same numbers) and count independent agreeing sources
+    groups: dict[tuple, list[Candidate]] = {}
+    for c in cands:
+        groups.setdefault(c.key(), []).append(c)
+    axis = set(axis_labels or [])
+
+    def score(group: list[Candidate]) -> tuple:
+        c = group[0]
+        keys = set(c.values)
+        cover = len(keys & axis) / len(axis) if axis else 1.0
+        extra = len(keys - axis) if axis else 0
+        sources = {g.source for g in group}
+        prio = max(PRIORITY.get(s, 1) for s in sources)
+        named = 1 if any(VALUE_HINT.search(g.series or "") for g in group) else 0
+        bad = 1 if all(BAD_SERIES.search(g.series or "") for g in group) else 0
+        exact = 1 if any(g.exact for g in group) else 0
+        return (round(cover, 3), -bad, exact, named, len(sources), prio, len(keys), -extra)
+
+    ranked = sorted(groups.values(), key=score, reverse=True)
+    best = ranked[0]
+    bc = best[0]
+    sources = {g.source for g in best}
+    keys = set(bc.values)
+    reasons = [f"{len(bc.values)} values from {', '.join(sorted(sources))}"
+               + (f" (series '{bc.series}')" if bc.series else "")]
+    confident = True
+    if axis and not axis <= keys:
+        confident = False
+        reasons.append(f"missing {sorted(axis - keys)[:6]} that appear on the chart")
+    if not any(g.exact for g in best):
+        confident = False
+        reasons.append("only rounded values")
+    # a strong exact source that disagrees with another exact strong source on shared keys -> unsure
+    for other in ranked[1:]:
+        oc = other[0]
+        shared = keys & set(oc.values)
+        if not shared or not any(g.exact for g in other):
+            continue
+        if PRIORITY.get(oc.source, 1) < 4 or len(shared) < 0.8 * len(keys):
+            continue
+        if BAD_SERIES.search(oc.series or "") or (oc.series and oc.series != bc.series and VALUE_HINT.search(bc.series or "")):
+            continue
+        if any(oc.values[k] != bc.values[k] for k in shared):
+            confident = False
+            reasons.append(f"another source ({oc.source} '{oc.series}') disagrees")
+            break
+    # rounded tooltips that disagree by more than rounding -> unsure
+    for other in ranked[1:]:
+        oc = other[0]
+        if oc.source != "tooltip":
+            continue
+        for k in keys & set(oc.values):
+            tol = max(1, abs(bc.values[k]) * (0.01 if not oc.exact else 0))
+            if abs(oc.values[k] - bc.values[k]) > tol:
+                confident = False
+                reasons.append(f"tooltip shows {oc.values[k]} for {k}, data says {bc.values[k]}")
+                break
+    multi_series = [g for g in ranked if set(g[0].values) == keys and g is not best and PRIORITY.get(g[0].source, 1) >= 4
+                    and not any(x.source == "tooltip" for x in g)]
+    if multi_series and not VALUE_HINT.search(bc.series or "") and not any(BAD_SERIES.search(m[0].series or "") for m in multi_series):
+        confident = False
+        reasons.append("several series and none is clearly named revenue")
+    if len(sources) >= 2 and keys >= axis:
+        reasons.append("independent sources agree")
+    ordered = sorted(bc.values.items(), key=lambda kv: _code_sort(kv[0]))
+    return Choice(dict(ordered), confident, "; ".join(reasons), [g[0] for g in ranked])
+
+
+def _code_sort(code: str) -> tuple:
+    m = re.match(r"([A-Za-z_-]*)(\d+)", code)
+    return (m.group(1), int(m.group(2))) if m else (code, 0)
+
+
+# ---------------------------------------------------------------- assignment id
+ASSIGN_PATTERNS = [
+    re.compile(r"(?i)assignment(?:\s*(?:id|code))?\s*[:#=]\s*[\"']?([A-Za-z0-9][A-Za-z0-9_.:-]{2,80})"),
+    re.compile(r"(?i)assignment\s+([A-Za-z0-9]*\d[A-Za-z0-9_.:-]{2,80})"),
+    re.compile(r"(?i)\b(?:chart|report)\s*id\s*[:#=]\s*([A-Za-z0-9][A-Za-z0-9_.:-]{2,80})"),
+    re.compile(r"(?i)(?<![\w-])id\s*[:#=]\s*([A-Za-z0-9][A-Za-z0-9_.:-]{2,80})"),
+]
+
+
+def find_assignment(texts: Iterable[str], json_objs: Iterable[Any] = ()) -> Optional[str]:
+    for obj in json_objs:
+        hit = _find_key(obj, re.compile(r"(?i)^assignment(_?id)?$|^assignmentId$"))
+        if isinstance(hit, (str, int)) and str(hit).strip():
+            return str(hit).strip()
+    for pat in ASSIGN_PATTERNS:
+        for t in texts:
+            m = pat.search(t or "")
+            if m:
+                return m.group(1).rstrip(".:,;")
+    return None
+
+
+def _find_key(o: Any, pat: re.Pattern, depth: int = 0) -> Any:
+    if depth > 10:
+        return None
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if pat.search(str(k)) and isinstance(v, (str, int)):
+                return v
+        for v in o.values():
+            r = _find_key(v, pat, depth + 1)
+            if r is not None:
+                return r
+    elif isinstance(o, list):
+        for v in o[:2000]:
+            r = _find_key(v, pat, depth + 1)
+            if r is not None:
+                return r
+    return None
+
+
+def validate_report(report: Any, axis_labels: Optional[list[str]] = None) -> list[str]:
+    problems: list[str] = []
+    if not isinstance(report, dict):
+        return ["report is not a JSON object"]
+    a = report.get("assignment")
+    if not isinstance(a, str) or not a.strip():
+        problems.append("assignment ID is missing")
+    vals = report.get("values")
+    if not isinstance(vals, dict) or len(vals) < 2:
+        problems.append("values must map at least 2 date codes to numbers")
+        return problems
+    for k, v in vals.items():
+        if not isinstance(k, str) or not k.strip():
+            problems.append(f"bad date code {k!r}")
+        if not isinstance(v, int) or isinstance(v, bool):
+            problems.append(f"{k}: {v!r} is not a whole number")
+    if axis_labels:
+        missing = [x for x in axis_labels if x not in vals]
+        if missing:
+            problems.append(f"missing date codes shown on the chart: {missing[:8]}")
+    return problems
+
+----- ga6/extract.py -----
+"""
+Read exact revenue values from an interactive chart page with a real browser (Playwright).
+
+Reproducible use (any computer with Python):
+    pip install playwright && python -m playwright install chromium
+    python -m ga6.extract "<your chart link>" out_dir
+It writes out_dir/report.json plus everything it saw (page text, downloaded data,
+chart-library state, hover tooltips, screenshot) so a human or an AI can double-check.
+
+How it reads the chart (most exact first):
+ 1. records every JSON/text response the page downloads (also while hovering)
+ 2. reads chart-library memory: Chart.js, ECharts, Plotly, Highcharts, d3-bound __data__
+ 3. reads page-level JS variables, inline <script> data, SVG <title>/aria-label/data-* text
+ 4. hovers over every bar/point (or sweeps the canvas) and records the tooltip text
+then keeps the candidate that covers every date code on the axis, prefers exact numbers,
+and checks that independent sources agree (see ga6/values.py: choose()).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlsplit
+
+from ga6.values import (Candidate, Choice, axis_labels_from_text, candidate_from_texts, candidates_from_json,
+                        candidates_from_points, candidates_from_script_text, choose, find_assignment, point_records)
+
+STATE_JS = r"""
+() => {
+  const seen = new WeakSet();
+  const clone = (v, d) => {
+    if (v === null || v === undefined) return null;
+    const t = typeof v;
+    if (t === 'number' || t === 'string' || t === 'boolean') return v;
+    if (t === 'function' || t === 'symbol' || t === 'bigint') return null;
+    if (d > 7) return null;
+    if (v instanceof Node || v === window) return null;
+    if (seen.has(v)) return null;
+    seen.add(v);
+    if (Array.isArray(v) || ArrayBuffer.isView(v)) return Array.from(v).slice(0, 5000).map(x => clone(x, d + 1));
+    if (v instanceof Date) return v.toISOString();
+    const o = {};
+    let n = 0;
+    for (const k of Object.keys(v)) {
+      if (n++ > 300) break;
+      if (k.startsWith('_') && k !== '__data__') continue;
+      try { o[k] = clone(v[k], d + 1); } catch (e) {}
+    }
+    return o;
+  };
+  const out = {chartjs: [], echarts: [], plotly: [], highcharts: [], d3: [], globals: {}, texts: [], vega: []};
+  try {
+    if (window.Chart) {
+      const inst = Chart.instances ? Object.values(Chart.instances) : [];
+      document.querySelectorAll('canvas').forEach(c => { try { const x = Chart.getChart && Chart.getChart(c); if (x && !inst.includes(x)) inst.push(x); } catch (e) {} });
+      inst.forEach(c => out.chartjs.push(clone({labels: c.data.labels, datasets: (c.data.datasets || []).map(s => ({label: s.label, data: s.data}))}, 0)));
+    }
+  } catch (e) {}
+  try {
+    if (window.echarts) document.querySelectorAll('div,canvas').forEach(el => {
+      const i = echarts.getInstanceByDom(el); if (!i) return;
+      const o = i.getOption(); out.echarts.push(clone({xAxis: o.xAxis, yAxis: o.yAxis, series: o.series, dataset: o.dataset}, 0));
+    });
+  } catch (e) {}
+  try { document.querySelectorAll('.js-plotly-plot').forEach(g => out.plotly.push(clone((g.data || []).map(t => ({name: t.name, x: t.x, y: t.y, text: t.text, customdata: t.customdata})), 0))); } catch (e) {}
+  try {
+    if (window.Highcharts) (Highcharts.charts || []).filter(Boolean).forEach(c => out.highcharts.push(clone({
+      categories: c.xAxis && c.xAxis[0] && c.xAxis[0].categories,
+      series: c.series.map(s => ({name: s.name, data: s.data.map(p => ({category: p.category, name: p.name, y: p.y}))}))}, 0)));
+  } catch (e) {}
+  try {
+    const views = [];
+    document.querySelectorAll('*').forEach(el => { if (el.__vega_view__) views.push(el.__vega_view__); });
+    if (window.VEGA_DEBUG && VEGA_DEBUG.view) views.push(VEGA_DEBUG.view);
+    views.forEach(v => { try { const ds = v.getState({data: () => true, signals: () => false}).data; out.vega.push(clone(ds, 0)); } catch (e) {} });
+  } catch (e) {}
+  try {
+    const bound = [];
+    document.querySelectorAll('svg *').forEach(el => { if (el.__data__ !== undefined && bound.length < 5000) bound.push(el.__data__); });
+    out.d3.push(clone(bound, 0));
+  } catch (e) {}
+  try {
+    const f = document.createElement('iframe'); f.style.display = 'none'; document.body.appendChild(f);
+    const native = new Set(Object.getOwnPropertyNames(f.contentWindow)); f.remove();
+    for (const k of Object.getOwnPropertyNames(window)) {
+      if (native.has(k) || /^(webkit|on)/.test(k)) continue;
+      let v; try { v = window[k]; } catch (e) { continue; }
+      if (v && (typeof v === 'object') && !(v instanceof Node)) { const c = clone(v, 1); if (c !== null) out.globals[k] = c; }
+    }
+  } catch (e) {}
+  const push = s => { if (s && /\d/.test(s) && s.length < 400) out.texts.push(s.trim()); };
+  document.querySelectorAll('svg title, [aria-label], [data-value], [data-revenue], [data-tooltip], [title]').forEach(el => {
+    push(el.tagName.toLowerCase() === 'title' ? el.textContent : '');
+    push(el.getAttribute('aria-label')); push(el.getAttribute('title')); push(el.getAttribute('data-tooltip'));
+    const ds = el.dataset || {}; const parts = Object.values(ds).join(' '); if (parts) push(parts);
+  });
+  document.querySelectorAll('svg').forEach(svg => { svg.querySelectorAll('*').forEach(el => {
+      const ds = el.dataset || {}; const keys = Object.keys(ds); if (keys.length) push(keys.map(k => ds[k]).join(' ')); }); });
+  out.svgText = Array.from(document.querySelectorAll('svg text, svg tspan')).map(t => t.textContent.trim()).filter(Boolean).slice(0, 3000);
+  out.scripts = Array.from(document.querySelectorAll('script:not([src])')).map(s => s.textContent).join('\n;\n').slice(0, 2000000);
+  return out;
+}
+"""
+
+TOOLTIP_JS = r"""
+() => {
+  const res = [];
+  const cand = document.querySelectorAll('[role=tooltip], [class*=tooltip i], [id*=tooltip i], [class*=tip i], [class*=popup i], [class*=hover i], [class*=label i], div, span');
+  for (const el of cand) {
+    if (res.length > 30) break;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+    const isTip = /tooltip|tip|popup|hover/i.test((el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className) + ' ' + el.id + ' ' + (el.getAttribute('role') || ''));
+    if (!isTip && !(st.position === 'absolute' || st.position === 'fixed')) continue;
+    const t = (el.innerText || '').trim();
+    if (t && t.length < 300 && /\d/.test(t)) res.push(t);
+  }
+  return res;
+}
+"""
+
+TARGETS_JS = r"""
+() => {
+  const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? r : null; };
+  const charts = [...document.querySelectorAll('svg, canvas, img')].map(el => [el, vis(el)]).filter(x => x[1] && x[1].width > 150 && x[1].height > 80)
+      .sort((a, b) => b[1].width * b[1].height - a[1].width * a[1].height);
+  if (!charts.length) return {box: null, points: []};
+  const [el, box] = charts[0];
+  const pts = [];
+  if (el.tagName.toLowerCase() === 'svg') {
+    el.querySelectorAll('rect, circle, path, ellipse, polygon, use').forEach(s => {
+      const r = vis(s); if (!r) return;
+      if (r.width * r.height > 0.4 * box.width * box.height) return;
+      pts.push([r.x + r.width / 2, r.y + Math.max(1, r.height / 2)]);
+      if (r.height > 6) pts.push([r.x + r.width / 2, r.y + r.height - 3]);
+    });
+  }
+  return {box: {x: box.x, y: box.y, width: box.width, height: box.height, tag: el.tagName.toLowerCase()}, points: pts.slice(0, 600)};
+}
+"""
+
+
+def _redact(url: str) -> str:
+    """Drop query strings / fragments so signed parameters never reach a file or a log."""
+    p = urlsplit(url)
+    return f"{p.scheme}://{p.netloc}{p.path}"
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.responses: list[dict] = []
+        self._tasks: list[asyncio.Task] = []
+
+    def attach(self, page: Any) -> None:
+        page.on("response", lambda r: self._tasks.append(asyncio.ensure_future(self._grab(r))))
+
+    async def _grab(self, resp: Any) -> None:
+        try:
+            ct = (resp.headers or {}).get("content-type", "")
+            if not any(x in ct for x in ("json", "text/plain", "javascript", "csv", "text/html", "xml")):
+                return
+            body = await resp.body()
+            if len(body) > 3_000_000:
+                return
+            self.responses.append({"url": _redact(resp.url), "status": resp.status, "content_type": ct,
+                                   "body": body.decode("utf-8", "replace")})
+        except Exception:
+            pass
+
+    async def settle(self) -> None:
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+            self._tasks.clear()
+
+
+async def _hover_sweep(page: Any, deadline: float) -> list[str]:
+    texts: list[str] = []
+    info = await page.evaluate(TARGETS_JS)
+    box = info.get("box")
+    if not box:
+        return texts
+    pts = [tuple(p) for p in info.get("points") or []]
+    if not pts:  # canvas / image: sweep across the plot at a few heights
+        step = max(2.0, box["width"] / 300)
+        for frac in (0.92, 0.6, 0.3):
+            y = box["y"] + box["height"] * frac
+            x = box["x"] + 2
+            while x < box["x"] + box["width"] - 2:
+                pts.append((x, y))
+                x += step
+    last = None
+    for (x, y) in pts:
+        if time.monotonic() > deadline:
+            break
+        try:
+            await page.mouse.move(x, y)
+            await page.wait_for_timeout(30)
+            tips = await page.evaluate(TOOLTIP_JS)
+        except Exception:
+            continue
+        key = "\n".join(tips)
+        if tips and key != last:
+            texts.extend(tips)
+            last = key
+    await page.mouse.move(0, 0)
+    return texts
+
+
+async def extract_page(page: Any, recorder: Recorder, out_dir: Path, *, hover_seconds: float = 75) -> dict:
+    """Everything is saved in out_dir; returns {'assignment', 'choice', 'axis', 'candidates'}."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        await page.wait_for_load_state("networkidle", timeout=20000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(1500)
+    text = await page.inner_text("body")
+    state = await page.evaluate(STATE_JS)
+    tooltips = await _hover_sweep(page, time.monotonic() + hover_seconds)
+    await page.wait_for_timeout(800)
+    await recorder.settle()
+    try:
+        await page.screenshot(path=str(out_dir / "screenshot.png"), full_page=True)
+    except Exception:
+        pass
+
+    cands: list[Candidate] = []
+    json_objs: list[Any] = []
+    points: list = []
+    for r in recorder.responses:
+        body = r["body"]
+        try:
+            obj = json.loads(body)
+            json_objs.append(obj)
+            cands += candidates_from_json(obj, "network", r["url"])
+            points += point_records(obj)
+        except Exception:
+            if "html" in r["content_type"] or "javascript" in r["content_type"]:
+                cands += candidates_from_script_text(body, r["url"])
+            else:
+                c = candidate_from_texts(body.splitlines(), "network", r["url"])
+                if c:
+                    cands.append(c)
+    cands += candidates_from_points(points)
+    for lib in ("chartjs", "echarts", "plotly", "highcharts", "vega", "d3"):
+        for obj in state.get(lib) or []:
+            cands += candidates_from_json(obj, "library", lib)
+    for k, v in (state.get("globals") or {}).items():
+        cands += candidates_from_json(v, "globals", f"window.{k}")
+        json_objs.append({k: v})
+    cands += candidates_from_script_text(state.get("scripts") or "")
+    c = candidate_from_texts(state.get("texts") or [], "markup", "svg title/aria/data-*")
+    if c:
+        cands.append(c)
+    c = candidate_from_texts(tooltips, "tooltip", "hover")
+    if c:
+        cands.append(c)
+
+    axis = axis_labels_from_text("\n".join(state.get("svgText") or [])) or axis_labels_from_text(text)
+    assignment = find_assignment([text, *(state.get("svgText") or [])], json_objs)
+    choice: Optional[Choice] = choose(cands, axis)
+
+    (out_dir / "page.txt").write_text(text)
+    (out_dir / "network.json").write_text(json.dumps(recorder.responses, indent=1)[:20_000_000])
+    st = dict(state)
+    st["scripts"] = (st.get("scripts") or "")[:500_000]
+    (out_dir / "chart_state.json").write_text(json.dumps(st, indent=1, default=str)[:20_000_000])
+    (out_dir / "tooltips.json").write_text(json.dumps(tooltips, indent=1))
+    (out_dir / "candidates.json").write_text(json.dumps(
+        [{"source": c.source, "series": c.series, "where": c.where, "exact": c.exact, "values": c.values} for c in cands],
+        indent=1))
+    summary = {"assignment": assignment, "axis_labels": axis,
+               "values": choice.values if choice else None,
+               "confident": bool(choice and choice.confident), "reason": choice.reason if choice else "no candidates"}
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=1))
+    return {"assignment": assignment, "choice": choice, "axis": axis, "candidates": cands}
+
+
+async def _main(url: str, out: str) -> int:
+    from playwright.async_api import async_playwright
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch()
+        page = await browser.new_page(viewport={"width": 1400, "height": 900})
+        rec = Recorder()
+        rec.attach(page)
+        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        res = await extract_page(page, rec, Path(out))
+        await browser.close()
+    ch = res["choice"]
+    report = {"assignment": res["assignment"], "values": ch.values if ch else {}}
+    Path(out, "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps({"report": report, "confident": bool(ch and ch.confident), "reason": ch.reason if ch else ""}, indent=1))
+    return 0 if ch and res["assignment"] else 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        print("usage: python -m ga6.extract '<chart url>' <out_dir>")
+        sys.exit(2)
+    sys.exit(asyncio.run(_main(sys.argv[1], sys.argv[2])))
